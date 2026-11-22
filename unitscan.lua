@@ -95,9 +95,6 @@ local function detect_mods()
 	if MODS.Nampower then
 		unitscan:RegisterEvent'UNIT_DIED'
 	end
-	if MODS.ClassicAPI then
-		unitscan:RegisterEvent'NAME_PLATE_UNIT_ADDED'
-	end
 end
 
 detect_mods()
@@ -205,11 +202,14 @@ unitscan:SetScript('OnEvent', function()
 		-- currently tracking as "found", drop it immediately rather than
 		-- waiting for the 90s zone-target reload.
 		if unitscan.foundGuid and arg1 == unitscan.foundGuid then
-			unitscan.foundGuid = nil
 			if CAN_MARK and unitscan.markedUnit then
-				pcall(SetRaidTarget, unitscan.markedUnit, 0)
+				local currentGuid = unitscan.get_guid(unitscan.markedUnit)
+				if currentGuid == arg1 then
+					pcall(SetRaidTarget, unitscan.markedUnit, 0)
+				end
 				unitscan.markedUnit = nil
 			end
+			unitscan.foundGuid = nil
 		end
 	elseif event == "NAME_PLATE_UNIT_ADDED" then
 		-- ClassicAPI-only event, fires within a tick of the plate appearing
@@ -240,9 +240,6 @@ unitscan:RegisterEvent'START_AUTOREPEAT_SPELL'
 unitscan:RegisterEvent'STOP_AUTOREPEAT_SPELL'
 if MODS.Nampower then
 	unitscan:RegisterEvent'UNIT_DIED'
-end
-if MODS.ClassicAPI then
-	unitscan:RegisterEvent'NAME_PLATE_UNIT_ADDED'
 end
 
 local BROWN = {.7, .15, .05}
@@ -678,6 +675,14 @@ function unitscan.LOAD()
 		SlashCmdList.UNITSCANTARGET()
 	end)
 
+	local button_autoclose = function()
+		if this.autoCloseTime and GetTime() >= this.autoCloseTime then
+			this.autoCloseTime = nil
+			this:SetScript('OnUpdate', nil)
+			this:Hide()
+		end
+	end
+
 	function button:set_target()
 		-- Prefer showing the model of the live unit token we actually found
 		-- (nameplate scan) over relying on "target" (legacy scan already set
@@ -692,8 +697,10 @@ function unitscan.LOAD()
 
 		if unitscan_wf and unitscan_wf > 0 then
 			self.autoCloseTime = GetTime() + unitscan_wf
+			self:SetScript('OnUpdate', button_autoclose)
 		else
 			self.autoCloseTime = nil
+			self:SetScript('OnUpdate', nil)
 		end
 
 		-- VanillaHelpers: drop a distinct minimap blip on whatever was found,
@@ -870,13 +877,6 @@ do
 	function unitscan.UPDATE()
 		if unitscan.scan then
 			local now = GetTime()
-			if unitscan.button and unitscan.button:IsShown() and unitscan.button.autoCloseTime then
-				if now >= unitscan.button.autoCloseTime then
-					unitscan.button:Hide()
-					unitscan.button.autoCloseTime = nil
-				end
-			end
-
 			local interval
 			if MODS.ClassicAPI then
 				interval = unitscan.inInstance and INSTANCE_CHECK_INTERVAL or CHECK_INTERVAL
@@ -1168,6 +1168,8 @@ function SlashCmdList.UNITSCANHELP(msg)
 	unitscan.print("  Retarget the last detected NPC (if available).")
 	unitscan.print("/unitscanmods")
 	unitscan.print("  Shows which optional mods were detected and which scan method is active.")
+	unitscan.print("/unitscantrace")
+	unitscan.print("  Toggles timestamped debug trace logging.")
 	unitscan.print("/unitscanhelp")
 	unitscan.print("  Shows this help message.")
 end
