@@ -64,8 +64,13 @@ local MODS = {}
 local GetGUID
 local CAN_TARGETUNIT
 local CAN_MARK
+local CAN_BE_RAID_TARGET
 local CAN_NATIVE_DIST
 local CAN_NATIVE_LOS
+local CAN_NAMEPLATE_GUIDS
+local CAN_TOKEN_FROM_NAME
+local CAN_TOKEN_FROM_GUID
+local CAN_FLASH_CLIENT
 
 local function detect_mods()
 	-- SuperWoW sets these globals per its own documented feature list.
@@ -75,22 +80,40 @@ local function detect_mods()
 	-- versions (its own changelog shows the migration) — check both.
 	GetGUID = UnitGUID or GetUnitGUID
 	MODS.Nampower = (type(GetNampowerVersion) == 'function') or (GetGUID ~= nil) or (type(GetCVar) == 'function' and GetCVar('NP_SpellQueueWindowMs') ~= nil)
+	if type(GetNampowerVersion) == 'function' then
+		local maj, min, pat = GetNampowerVersion()
+		if maj then
+			MODS.NampowerVersion = tostring(maj) .. "." .. tostring(min or 0) .. "." .. tostring(pat or 0)
+		end
+	end
 
-	-- UnitXP_SP3's own documented existence check.
+	-- UnitXP_SP3's own documented existence check + v94 version tag.
 	MODS.UnitXP = (type(UnitXP) == 'function') and pcall(UnitXP, 'nop', 'nop')
+	if MODS.UnitXP then
+		local ok, tag = pcall(UnitXP, 'version', 'tag')
+		if ok and tag then
+			MODS.UnitXPVersion = tostring(tag)
+		end
+	end
 
 	-- ClassicAPI: check CLASSIC_API_VERSION, C_NamePlate, or nameplate1 token.
 	MODS.ClassicAPI = (CLASSIC_API_VERSION ~= nil) or (C_NamePlate ~= nil) or (type(UnitExists) == 'function' and (function()
 		local ok = pcall(UnitExists, 'nameplate1')
 		return ok
 	end)())
+	MODS.ClassicAPIVersion = CLASSIC_API_VERSION
 
 	MODS.VanillaHelpers = (type(SetUnitBlip) == 'function')
 
 	CAN_TARGETUNIT = (type(TargetUnit) == 'function')
 	CAN_MARK = (type(SetRaidTarget) == 'function')
+	CAN_BE_RAID_TARGET = (type(CanBeRaidTarget) == 'function')
 	CAN_NATIVE_DIST = (type(UnitDistanceSquared) == 'function')
 	CAN_NATIVE_LOS = (type(UnitInLineOfSight) == 'function')
+	CAN_NAMEPLATE_GUIDS = (C_NamePlate ~= nil and type(C_NamePlate.GetNamePlateGUIDs) == 'function')
+	CAN_TOKEN_FROM_NAME = (type(UnitTokenFromName) == 'function')
+	CAN_TOKEN_FROM_GUID = (type(UnitTokenFromGUID) == 'function')
+	CAN_FLASH_CLIENT = (type(FlashClientIcon) == 'function')
 
 	if MODS.Nampower then
 		unitscan:RegisterEvent'UNIT_DIED'
@@ -272,10 +295,13 @@ do
 			PlaySoundFile[[Interface\AddOns\unitscan-turtle-hc\gruntling_horn_bb.ogg]]
 			last_played = GetTime()
 
-			-- UnitXP_SP3: also flash the taskbar / play an OS-level sound so
-			-- you get alerted even if the game window is in the background.
-			if MODS.UnitXP then
+			-- Taskbar flash: prefer ClassicAPI native FlashClientIcon(), fallback to UnitXP_SP3.
+			if CAN_FLASH_CLIENT then
+				pcall(FlashClientIcon)
+			elseif MODS.UnitXP then
 				pcall(UnitXP, 'notify', 'taskbarIcon')
+			end
+			if MODS.UnitXP then
 				pcall(UnitXP, 'notify', 'systemSound')
 			end
 		end
@@ -309,10 +335,11 @@ do
 	local _UIErrorsFrame_OnEvent = UIErrorsFrame_OnEvent
 	local pass = function() end
 
-	-- Time-sliced queue for legacy TargetByName fallback.
+	-- Time-sliced queue for legacy TargetByName and ClassicAPI UnitTokenFromName.
 	local scanQueue = {}
 	local scanQueueLen = 0
 	local scanCursor = 1
+	local plateGuidsBuf = {}
 
 	function unitscan.rebuild_scan_queue()
 		local idx = 0
@@ -430,6 +457,7 @@ do
 	-- draws a glowing screen outline around whatever carries the mark.
 	local function apply_mark(unit)
 		if not (CAN_MARK and unitscan_mark == 1) then return end
+		if CAN_BE_RAID_TARGET and not CanBeRaidTarget(unit) then return end
 		if unitscan.markedUnit then
 			pcall(SetRaidTarget, unitscan.markedUnit, 0)
 		end
@@ -437,36 +465,36 @@ do
 		unitscan.markedUnit = unit
 	end
 
+	local function trigger_alert(unit, displayKey, isExplicit)
+		unitscan.foundUnit = unit
+		unitscan.foundGuid = unitscan.get_guid(unit)
+		unitscan.foundTarget = displayKey
+		if isExplicit then
+			unitscan.toggle_target(displayKey)
+		else
+			unitscan.toggle_zonetarget(displayKey)
+		end
+		unitscan.play_sound()
+		unitscan.flash.animation:Play()
+		unitscan.button:set_target()
+		apply_mark(unit)
+	end
+
 	-- Shared "did this already-resolved unit match either list, and if so
-	-- fire the alert" step. Used by nameplate_scan, NAME_PLATE_UNIT_ADDED,
-	-- and check_guid so the alert sequence only lives in one place.
+	-- fire the alert" step. Used by nameplate_scan and NAME_PLATE_UNIT_ADDED.
 	local function evaluate_unit(unit, uname)
 		if not uname then return false end
 
 		if next(unitscan_targets) ~= nil then
 			local key = strupper(uname)
 			if unitscan_targets[key] and passes_filters(unit, true) then
-				unitscan.foundUnit = unit
-				unitscan.foundGuid = unitscan.get_guid(unit)
-				unitscan.foundTarget = key
-				unitscan.toggle_target(key)
-				unitscan.play_sound()
-				unitscan.flash.animation:Play()
-				unitscan.button:set_target()
-				apply_mark(unit)
+				trigger_alert(unit, key, true)
 				return true
 			end
 		end
 
 		if unitscan_zonetargets and unitscan_zonetargets[uname] and passes_filters(unit, false) then
-			unitscan.foundUnit = unit
-			unitscan.foundGuid = unitscan.get_guid(unit)
-			unitscan.foundTarget = uname
-			unitscan.toggle_zonetarget(uname)
-			unitscan.play_sound()
-			unitscan.flash.animation:Play()
-			unitscan.button:set_target()
-			apply_mark(unit)
+			trigger_alert(unit, uname, false)
 			return true
 		end
 
@@ -482,12 +510,34 @@ do
 	end
 
 	-- Strategy 1: nameplate scan (polling sweep running every 0.5s open-world
-	-- or 1.0s in instances as a safety net alongside NAME_PLATE_UNIT_ADDED).
-	-- Zero GC allocation; skips immediately when both target lists are empty.
+	-- or 1.0s in 5-man instances alongside NAME_PLATE_UNIT_ADDED).
+	-- Uses C_NamePlate.GetNamePlateGUIDs(plateGuidsBuf) when available for
+	-- zero-allocation iteration, falling back to pre-allocated nameplate1..40.
 	local function nameplate_scan()
 		if next(unitscan_targets) == nil and (not unitscan_zonetargets or next(unitscan_zonetargets) == nil) then
 			return
 		end
+		if CAN_NAMEPLATE_GUIDS then
+			local guids = C_NamePlate.GetNamePlateGUIDs(plateGuidsBuf)
+			local count = table.getn(guids)
+			for i = 1, count do
+				local guid = guids[i]
+				if guid and UnitExists(guid) then
+					local unit = (CAN_TOKEN_FROM_GUID and UnitTokenFromGUID(guid)) or guid
+					if evaluate_unit(unit, UnitName(guid)) then
+						if unitscan.trace then
+							unitscan.print(string.format("[trace %.2f] nameplate_scan(GUID) matched %s", GetTime(), tostring(unit)))
+						end
+						return
+					end
+				end
+			end
+			if unitscan.trace and count > 0 then
+				unitscan.print(string.format("[trace %.2f] nameplate_scan(GUID) checked %d plates", GetTime(), count))
+			end
+			return
+		end
+
 		local active = 0
 		for i = 1, MAX_NAMEPLATES do
 			local unit = NAMEPLATE_TOKENS[i]
@@ -503,6 +553,34 @@ do
 		end
 		if unitscan.trace and active > 0 then
 			unitscan.print(string.format("[trace %.2f] nameplate_scan checked %d plates", GetTime(), active))
+		end
+	end
+
+	-- Time-sliced long-range scan via ClassicAPI UnitTokenFromName(name, true):
+	-- detects loaded units beyond nameplate range (or with nameplates off)
+	-- without ever touching the player's target.
+	function unitscan.remote_scan_step()
+		if scanQueueLen == 0 then return end
+		local count = LEGACY_BATCH_SIZE
+		if count > scanQueueLen then
+			count = scanQueueLen
+		end
+		for i = 1, count do
+			local entry = scanQueue[scanCursor]
+			scanCursor = scanCursor + 1
+			if scanCursor > scanQueueLen then
+				scanCursor = 1
+			end
+			if entry then
+				local unit = UnitTokenFromName(entry.name, true)
+				if unit and UnitExists(unit) and passes_filters(unit, entry.explicit) then
+					if unitscan.trace then
+						unitscan.print(string.format("[trace %.2f] UnitTokenFromName matched %s (%s)", GetTime(), entry.name, tostring(unit)))
+					end
+					trigger_alert(unit, entry.name, entry.explicit)
+					return
+				end
+			end
 		end
 	end
 
@@ -862,7 +940,8 @@ function unitscan.LOAD()
 		tostring(MODS.ClassicAPI), tostring(MODS.SuperWoW), tostring(MODS.Nampower),
 		tostring(MODS.UnitXP), tostring(MODS.VanillaHelpers)))
 	if MODS.ClassicAPI then
-		unitscan.print("using nameplate scan (0.5s open-world / 1.0s instance) + instant NAME_PLATE_UNIT_ADDED")
+		local extra = CAN_TOKEN_FROM_NAME and " + UnitTokenFromName range scan" or ""
+		unitscan.print("using nameplate scan (0.5s open-world / 1.0s instance) + instant NAME_PLATE_UNIT_ADDED" .. extra)
 	else
 		unitscan.print("using time-sliced TargetByName scan (install ClassicAPI to remove target flicker)")
 	end
@@ -874,6 +953,7 @@ end
 
 do
 	unitscan.last_check = GetTime()
+	unitscan.last_remote_check = GetTime()
 	function unitscan.UPDATE()
 		if unitscan.scan then
 			local now = GetTime()
@@ -890,6 +970,10 @@ do
 					unitscan.load_zonetargets()
 				end
 				unitscan.check_for_targets()
+			end
+			if MODS.ClassicAPI and CAN_TOKEN_FROM_NAME and (now - unitscan.last_remote_check >= LEGACY_TICK_INTERVAL) then
+				unitscan.last_remote_check = now
+				unitscan.remote_scan_step()
 			end
 		end
 	end
@@ -1084,13 +1168,23 @@ end
 SLASH_UNITSCANMODS1 = "/unitscanmods"
 function SlashCmdList.UNITSCANMODS(msg)
 	unitscan.print("===== Detected mods =====")
-	unitscan.print("ClassicAPI (nameplate scan, instant NAME_PLATE_UNIT_ADDED, native range/LOS): " .. tostring(MODS.ClassicAPI))
+	unitscan.print("ClassicAPI (nameplate scan, instant NAME_PLATE_UNIT_ADDED, native range/LOS): " .. tostring(MODS.ClassicAPI) .. (MODS.ClassicAPIVersion and (" (v" .. tostring(MODS.ClassicAPIVersion) .. ")") or ""))
+	unitscan.print("ClassicAPI v1.25.2 APIs: GetNamePlateGUIDs=" .. tostring(CAN_NAMEPLATE_GUIDS) .. " UnitTokenFromName=" .. tostring(CAN_TOKEN_FROM_NAME) .. " UnitTokenFromGUID=" .. tostring(CAN_TOKEN_FROM_GUID) .. " FlashClientIcon=" .. tostring(CAN_FLASH_CLIENT))
 	unitscan.print("SuperWoW (GUIDs, mark1-8): " .. tostring(MODS.SuperWoW))
-	unitscan.print("nampower (GUIDs, UNIT_DIED): " .. tostring(MODS.Nampower))
-	unitscan.print("UnitXP_SP3 (range/LOS fallback, taskbar/sound alert): " .. tostring(MODS.UnitXP))
+	unitscan.print("nampower (GUIDs, UNIT_DIED): " .. tostring(MODS.Nampower) .. (MODS.NampowerVersion and (" (v" .. MODS.NampowerVersion .. ")") or ""))
+	unitscan.print("UnitXP_SP3 (range/LOS fallback, taskbar/sound alert): " .. tostring(MODS.UnitXP) .. (MODS.UnitXPVersion and (" (" .. MODS.UnitXPVersion .. ")") or ""))
 	unitscan.print("VanillaHelpers (minimap blip on found unit): " .. tostring(MODS.VanillaHelpers))
 	unitscan.print("Native TargetUnit/SetRaidTarget available: " .. tostring(CAN_TARGETUNIT) .. " / " .. tostring(CAN_MARK))
-	unitscan.print("Scan method in use: " .. (MODS.ClassicAPI and "event-driven + zero-alloc nameplate scan" or "time-sliced TargetByName scan"))
+	local method
+	if MODS.ClassicAPI then
+		method = CAN_NAMEPLATE_GUIDS and "event-driven + zero-alloc GetNamePlateGUIDs" or "event-driven + zero-alloc nameplate scan"
+		if CAN_TOKEN_FROM_NAME then
+			method = method .. " + time-sliced UnitTokenFromName"
+		end
+	else
+		method = "time-sliced TargetByName scan"
+	end
+	unitscan.print("Scan method in use: " .. method)
 end
 
 SLASH_UNITSCANTOGGLE1 = "/unitscantoggle"
@@ -1176,15 +1270,24 @@ end
 
 SLASH_UNITSCANTARGET1 = '/unitscantarget'
 function SlashCmdList.UNITSCANTARGET()
-	-- Prefer a direct, unambiguous target by live unit token or GUID
+	-- Prefer a direct, unambiguous target by verified live unit token or GUID
 	-- (works correctly even with duplicate-named mobs nearby). Falls back to
 	-- name-based targeting, matching upstream behavior, if neither the mod
 	-- support nor the live token is available anymore.
 	if CAN_TARGETUNIT and unitscan.foundUnit and UnitExists(unitscan.foundUnit) then
-		TargetUnit(unitscan.foundUnit)
-		return
+		if (not unitscan.foundGuid) or (unitscan.get_guid(unitscan.foundUnit) == unitscan.foundGuid) then
+			TargetUnit(unitscan.foundUnit)
+			return
+		end
 	end
 	if CAN_TARGETUNIT and unitscan.foundGuid then
+		if CAN_TOKEN_FROM_GUID then
+			local liveToken = UnitTokenFromGUID(unitscan.foundGuid)
+			if liveToken and UnitExists(liveToken) then
+				TargetUnit(liveToken)
+				return
+			end
+		end
 		local ok = pcall(TargetUnit, unitscan.foundGuid)
 		if ok then return end
 	end

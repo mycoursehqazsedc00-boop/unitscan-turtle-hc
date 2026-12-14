@@ -12,10 +12,10 @@ feature-detected at load time and at `PLAYER_LOGIN`.
 
 | Mod | Role | What it adds here |
 |---|---|---|
-| [ClassicAPI](https://github.com/brues-code/ClassicAPI) | Optional | `nameplate1..nameplateN` unit tokens (scan without touching your target), `NAME_PLATE_UNIT_ADDED` event (instant detection), native `UnitDistanceSquared` / `UnitInLineOfSight` (range/LOS filtering) |
+| [ClassicAPI](https://github.com/brues-code/ClassicAPI) | Optional | `nameplate1..nameplateN` tokens & `C_NamePlate.GetNamePlateGUIDs(buf)` (zero-alloc scan), `NAME_PLATE_UNIT_ADDED` (instant detection), time-sliced `UnitTokenFromName` (targetless long-range scan), `UnitTokenFromGUID` (verified retargeting), `FlashClientIcon` (taskbar alert), `CanBeRaidTarget`, native `UnitDistanceSquared` / `UnitInLineOfSight` |
 | [SuperWoW](https://github.com/balakethelock/SuperWoW) | Optional | `UnitExists()` returns a GUID as its 2nd value — used as a GUID source |
-| [nampower](https://github.com/brues-code/nampower) | Optional | `GetUnitGUID` / `UnitGUID` — alternate GUID source; `UNIT_DIED` event — instantly drops a found zone-target instead of waiting on the reload timer |
-| [UnitXP_SP3](https://codeberg.org/konaka/UnitXP_SP3) | Optional | Fallback range/LOS source when ClassicAPI is absent; `UnitXP("notify", "taskbarIcon" / "systemSound")` for background alerts while tabbed out |
+| [nampower](https://github.com/brues-code/nampower) | Optional | `GetUnitGUID` / `UnitGUID` — alternate GUID source; `GetNampowerVersion()` readout; `UNIT_DIED` event — instantly drops a found zone-target instead of waiting on the reload timer |
+| [UnitXP_SP3](https://codeberg.org/konaka/UnitXP_SP3) | Optional | Fallback range/LOS source when ClassicAPI is absent; `UnitXP("version", "tag")` readout; `UnitXP("notify", "taskbarIcon" / "systemSound")` for background alerts |
 | [VanillaHelpers](https://github.com/isfir/VanillaHelpers) | Optional | `SetUnitBlip` — custom minimap marker on whatever was just found |
 
 Also uses `TargetUnit(unit)` and `SetRaidTarget(unit, index)`, which are native
@@ -45,11 +45,14 @@ the scan works even while you have a target, and detection is event-driven.
   scanner on or off at any time (persisted across reloads). Turning it `on`
   inside a raid instance temporarily overrides the raid auto-pause for that
   raid.
-- **Zero-allocation, faster nameplate scan.** Uses pre-allocated
-  `nameplate1..40` token strings, skips `strupper()` when no custom
-  `/unitscan` targets are set, and skips the loop when both target lists are
-  empty. Polling safety-net runs every `0.5s` in open-world (`1.0s` in 5-man
-  dungeons) alongside instant `NAME_PLATE_UNIT_ADDED` detection.
+- **Zero-allocation, faster nameplate + long-range scan.** Uses
+  `C_NamePlate.GetNamePlateGUIDs(buf)` when available (or pre-allocated
+  `nameplate1..40` tokens), skips `strupper()` when no custom `/unitscan`
+  targets are set, and skips the loop when both target lists are empty.
+  Polling safety-net runs every `0.5s` in open-world (`1.0s` in 5-man
+  dungeons) alongside instant `NAME_PLATE_UNIT_ADDED` detection. When
+  ClassicAPI provides `UnitTokenFromName`, also runs a time-sliced
+  (`2` names per `0.05s`) long-range scan without ever touching your target.
 - **Time-sliced legacy fallback.** When ClassicAPI is not installed,
   `TargetByName` checks are spread across frames (`2` targets per `0.05s`
   tick) instead of scanning the entire zone list in a single frame.
